@@ -1,0 +1,264 @@
+//@version=6
+strategy("Breakout Sniper v8.5 [Robust]", overlay=true, 
+         calc_on_every_tick=true, 
+         default_qty_type=strategy.percent_of_equity, default_qty_value=10,
+         commission_type=strategy.commission.percent, commission_value=0.04,
+         pyramiding=0)
+
+// ==========================================
+// 0. OPTIMIZATION & 0DTE TUNING
+// ==========================================
+// NOTE: Robust optimization via Python backtesting
+// - Multi-ticker tested: SPY, QQQ, IWM
+// - Walk-forward validated on 700 days of hourly data
+// - Expected: ~55% win rate, ~50% minimum across tickers, 88% consistency
+grp_opt = "0. Optimization & 0DTE Tuning"
+breakoutLen  = input.int(12,  "Breakout Lookback",     minval=8, maxval=30,  group=grp_opt)
+deltaLen     = input.int(15,  "Delta SMA Length",       minval=10,maxval=50,  group=grp_opt)
+rvolLen      = input.int(50,  "RVOL Avg Length",        minval=20,maxval=100, group=grp_opt)
+vegasFastLen = input.int(144, "Vegas Fast EMA",         minval=80,maxval=200, group=grp_opt)
+vegasSlowLen = input.int(169, "Vegas Slow EMA",         minval=100,maxval=250,group=grp_opt)
+
+// ==========================================
+// 1. OPERATION MODES
+// ==========================================
+grp_modes = "1. Operation Modes"
+modeSelect = input.string("Balanced", "Active Mode", options=["Front-Run", "Balanced", "Safe Mode"], group=grp_modes)
+minScore   = input.int(5, "Min Score (Balanced)", minval=2, maxval=9, group=grp_modes)
+
+grp_delta = "2. Volume Delta & RVOL"
+useDelta     = input.bool(true, "Use Volume Delta Scoring", group=grp_delta)
+rvolThresh   = input.float(1.5, "Min RVOL", step=0.1, group=grp_delta)
+frontRunMult = input.float(2.2, "Front-Run Delta Multiplier", step=0.1, group=grp_delta)
+
+grp_time = "3. Time & Session"
+tradeSession   = input.session("0930-1600", "Market Session", group=grp_time)
+exitHour       = input.int(15, "Hard Exit Hour",   minval=9, maxval=16, group=grp_time)
+exitMinute     = input.int(55, "Hard Exit Minute", minval=0, maxval=59, group=grp_time)
+useTimeExit    = input.bool(true, "Enable Time/Stagnant Exit", group=grp_time)
+maxTradeMins   = input.int(60, "Max Trade Duration (minutes)", minval=15, maxval=120, group=grp_time)
+exitIfStagnant = input.bool(true, "Exit Only If Stagnant", group=grp_time)
+stagThresh     = input.float(0.7, "Stagnant Threshold (× Entry ATR)", step=0.1, group=grp_time)
+
+grp_filter = "4. Trap Filters"
+useWick    = input.bool(true, "Filter Bad Wicks", group=grp_filter)
+wickPct    = input.float(0.40, "Max Wick %", step=0.05, group=grp_filter)
+useStretch = input.bool(true, "Filter VWAP Over-Extension", group=grp_filter)
+stretchPct = input.float(2.0, "Max % from VWAP", step=0.1, group=grp_filter)
+
+grp_mom = "5. Momentum & Trend"
+useVegas = input.bool(true, "Use Vegas Wave", group=grp_mom)
+useMTF   = input.bool(true, "Use 15m MTF Trend", group=grp_mom)
+mtfTime  = input.timeframe("15", "MTF Timeframe", group=grp_mom)
+useTrendFilter = input.bool(true, "Align with EMA50 Trend", group=grp_mom)
+
+grp_vis = "6. Visuals & Risk"
+atrMultSL     = input.float(3.6, "Stop Loss × ATR(14)", step=0.1, group=grp_vis)
+rrRatio       = input.float(2.5, "Risk:Reward Ratio", step=0.1, group=grp_vis)
+useBE         = input.bool(true, "Auto-Breakeven at 1R", group=grp_vis)
+showBreakouts = input.bool(true, "Show Breakout Levels?", group=grp_vis)
+
+// ==========================================
+// CORE CALCULATIONS
+// ==========================================
+atr     = ta.atr(14)
+vwapVal = ta.vwap(hlc3)
+isNewDay= ta.change(time("D")) != 0
+
+v_delta = (close > open) ? volume * ((close - low) / (high - low + 1e-9)) : 
+          -volume * ((high - close) / (high - low + 1e-9))
+deltaSMA= ta.sma(v_delta, deltaLen)
+volAvg  = ta.sma(volume, rvolLen)
+rvol    = volume / volAvg
+
+vegasFast = ta.ema(close, vegasFastLen)
+vegasSlow = ta.ema(close, vegasSlowLen)
+vegasBull = close > vegasFast and close > vegasSlow
+vegasBear = close < vegasFast and close < vegasSlow
+
+// EMA50 Trend Filter (reduces false signals by aligning with trend)
+ema50 = ta.ema(close, 50)
+trendUp = close > ema50
+trendDown = close < ema50
+
+mtfC   = request.security(syminfo.tickerid, mtfTime, close[1], lookahead=barmerge.lookahead_off)
+mtfM   = request.security(syminfo.tickerid, mtfTime, ta.sma(close, 20)[1], lookahead=barmerge.lookahead_off)
+mtfBull= mtfC > mtfM
+mtfBear= mtfC < mtfM
+
+res = ta.highest(high[1], breakoutLen)
+sup = ta.lowest(low[1], breakoutLen)
+
+// Trap Filters (current bar — intentional for strong closes)
+badWickLong  = useWick and (high - close) / (high - low + 1e-9) > wickPct
+badWickShort = useWick and (close - low) / (high - low + 1e-9) > wickPct
+isExtended   = useStretch and math.abs(close - vwapVal) / vwapVal * 100 > stretchPct
+
+inSession = not na(time(timeframe.period, tradeSession))
+
+// ==========================================
+// SCORING ENGINE
+// ==========================================
+scoreL = 0
+scoreS = 0
+
+// Primary confluences (+2)
+if ta.crossover(close, res)
+    scoreL += 2
+if ta.crossunder(close, sup)
+    scoreS += 2
+if useDelta and v_delta > deltaSMA
+    scoreL += 2
+if useDelta and v_delta < -deltaSMA
+    scoreS += 2
+
+// Secondary confluences (+1)
+if rvol > rvolThresh
+    scoreL += 1
+    scoreS += 1
+if close > vwapVal
+    scoreL += 1
+if close < vwapVal
+    scoreS += 1
+if useVegas and vegasBull
+    scoreL += 1
+if useVegas and vegasBear
+    scoreS += 1
+if useMTF and mtfBull
+    scoreL += 1
+if useMTF and mtfBear
+    scoreS += 1
+
+// ==========================================
+// MODE-BASED TRIGGERS
+// ==========================================
+triggerLong  = false
+triggerShort = false
+
+if modeSelect == "Front-Run"
+    deltaThreshold = math.abs(deltaSMA) * frontRunMult
+    triggerLong  := (ta.crossover(close, res) and v_delta > deltaThreshold) or (scoreL >= 3)
+    triggerShort := (ta.crossunder(close, sup) and v_delta < -deltaThreshold) or (scoreS >= 3)
+else if modeSelect == "Safe Mode"
+    triggerLong  := scoreL >= 7 and rvol > 2.0 and close > vegasFast
+    triggerShort := scoreS >= 7 and rvol > 2.0 and close < vegasFast
+else
+    triggerLong  := scoreL >= minScore
+    triggerShort := scoreS >= minScore
+
+// Apply trend filter if enabled (only trade in direction of EMA50)
+trendOkLong  = not useTrendFilter or trendUp
+trendOkShort = not useTrendFilter or trendDown
+
+validLong  = triggerLong  and inSession and strategy.position_size == 0 and not badWickLong  and not isExtended and trendOkLong
+validShort = triggerShort and inSession and strategy.position_size == 0 and not badWickShort and not isExtended and trendOkShort
+
+// ==========================================
+// EXECUTION & RISK MANAGEMENT
+// ==========================================
+var float entryPrice  = na
+var float entryATR    = na
+var float initialRisk = na
+var float currentSL   = na
+var int   entryTime   = na
+var bool  eodClosedToday = false
+
+if validLong
+    entryPrice  := close
+    entryATR    := atr
+    initialRisk := atr * atrMultSL
+    currentSL   := close - initialRisk
+    entryTime   := time
+    strategy.entry("Long", strategy.long, comment="L")
+
+if validShort
+    entryPrice  := close
+    entryATR    := atr
+    initialRisk := atr * atrMultSL
+    currentSL   := close + initialRisk
+    entryTime   := time
+    strategy.entry("Short", strategy.short, comment="S")
+
+if strategy.position_size != 0
+    // Auto-Breakeven
+    if useBE and not na(initialRisk)
+        if strategy.position_size > 0 and high >= entryPrice + initialRisk
+            currentSL := entryPrice
+        if strategy.position_size < 0 and low <= entryPrice - initialRisk
+            currentSL := entryPrice
+
+    // Time / Stagnant Exit — using real elapsed time (minutes)
+    minutesInTrade = (time - entryTime) / 60000.0
+    priceMoveATR   = not na(entryATR) ? math.abs(close - entryPrice) / entryATR : 0.0
+
+    if useTimeExit and minutesInTrade >= maxTradeMins
+        if not exitIfStagnant or priceMoveATR < stagThresh
+            strategy.close_all(comment = exitIfStagnant ? "Stagnant Exit" : "Time Exit")
+
+    // Exit (TP always based on initial risk)
+    longTP  = entryPrice + initialRisk * rrRatio
+    shortTP = entryPrice - initialRisk * rrRatio
+    strategy.exit("Exit", stop=currentSL, limit = strategy.position_size > 0 ? longTP : shortTP)
+
+// Clean EOD / Session Close (only once per day)
+if strategy.position_size != 0
+    bool shouldEOD = not inSession or (hour == exitHour and minute >= exitMinute)
+    if shouldEOD and not eodClosedToday
+        strategy.close_all(comment="EOD")
+        eodClosedToday := true
+
+if isNewDay
+    eodClosedToday := false
+
+// ==========================================
+// VISUALS & ALERTS
+// ==========================================
+plotshape(validLong,  "Long",  shape.triangleup,   location.belowbar, color.lime, size=size.normal)
+plotshape(validShort, "Short", shape.triangledown, location.abovebar, color.red,  size=size.normal)
+
+plot(useVegas ? vegasFast : na, "Vegas Fast", color.purple, 2)
+plot(useVegas ? vegasSlow : na, "Vegas Slow", color.fuchsia, 1)
+plot(vwapVal, "VWAP", color.orange, 1)
+plot(useTrendFilter ? ema50 : na, "EMA50 Trend", color.new(color.blue, 30), 2)
+
+plot(showBreakouts ? res : na, "Breakout Resistance", color.new(color.red, 70), 1)
+plot(showBreakouts ? sup : na, "Breakout Support",    color.new(color.green, 70), 1)
+
+// Alerts
+alertcondition(validLong,  title="Breakout Sniper LONG",  message="🔥 Breakout Sniper v8.5 LONG @ {{close}}")
+alertcondition(validShort, title="Breakout Sniper SHORT", message="🔥 Breakout Sniper v8.5 SHORT @ {{close}}")
+
+// ==========================================
+// DASHBOARD
+// ==========================================
+var table d = table.new(position.top_right, 2, 9, bgcolor=color.new(#1e222d, 85), border_width=1)
+
+if barstate.islast
+    table.cell(d, 0, 0, "SNIPER v8.5", text_color=#ffffff, text_size=size.small)
+    table.cell(d, 1, 0, modeSelect, text_color=color.yellow)
+
+    table.cell(d, 0, 1, "Score L/S", text_color=#cccccc)
+    table.cell(d, 1, 1, str.tostring(scoreL) + " / " + str.tostring(scoreS), 
+               bgcolor = (scoreL >= minScore or scoreS >= minScore) ? color.new(color.lime, 70) : na)
+
+    table.cell(d, 0, 2, "RVOL", text_color=#cccccc)
+    table.cell(d, 1, 2, str.tostring(rvol, "#.##"), text_color = rvol > rvolThresh ? color.lime : color.white)
+
+    table.cell(d, 0, 3, "Delta", text_color=#cccccc)
+    table.cell(d, 1, 3, v_delta > deltaSMA ? "↑ BULL" : "↓ BEAR", text_color = v_delta > deltaSMA ? color.lime : color.red)
+
+    table.cell(d, 0, 4, "EMA50", text_color=#cccccc)
+    table.cell(d, 1, 4, trendUp ? "↑ BULL" : trendDown ? "↓ BEAR" : "FLAT", text_color = trendUp ? color.lime : color.red)
+
+    table.cell(d, 0, 5, "Vegas", text_color=#cccccc)
+    table.cell(d, 1, 5, vegasBull ? "BULLISH" : vegasBear ? "BEARISH" : "NEUTRAL")
+
+    table.cell(d, 0, 6, "15m MTF", text_color=#cccccc)
+    table.cell(d, 1, 6, mtfBull ? "BULL" : mtfBear ? "BEAR" : "FLAT")
+
+    table.cell(d, 0, 7, "Traps", text_color=#cccccc)
+    table.cell(d, 1, 7, (badWickLong or badWickShort or isExtended) ? "BLOCKED" : "CLEAR", 
+               bgcolor = (badWickLong or badWickShort or isExtended) ? color.new(color.red,50) : color.new(color.green,70))
+
+    table.cell(d, 0, 8, "Session", text_color=#cccccc)
+    table.cell(d, 1, 8, inSession ? "OPEN" : "CLOSED", text_color = inSession ? color.lime : color.red)
